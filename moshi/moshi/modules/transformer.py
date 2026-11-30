@@ -310,7 +310,10 @@ class RingKVCache:
     def complete(self, k: torch.Tensor, v: torch.Tensor) -> KVCacheResult:
         assert k.shape[:-1] == v.shape[:-1], (k.shape, v.shape)
         B, H, T, D = k.shape
-        indexes = torch.arange(T, device=self.end_offset.device, dtype=self.end_offset.dtype) + self.end_offset
+        indexes = (
+            torch.arange(T, device=self.end_offset.device, dtype=self.end_offset.dtype)
+            + self.end_offset
+        )
         indexes = indexes % self.capacity
         self.cache[0].index_copy_(2, indexes, k)
         self.cache[1].index_copy_(2, indexes, v)
@@ -349,7 +352,9 @@ class RingKVCache:
         return {"cache": self.cache, "end_offset": self.end_offset}
 
 
-def _rotate_rope_keys(x: torch.Tensor, shift: torch.Tensor, max_period: float) -> torch.Tensor:
+def _rotate_rope_keys(
+    x: torch.Tensor, shift: torch.Tensor, max_period: float
+) -> torch.Tensor:
     """Move RoPE-encoded vectors forward by `shift` positions.
 
     `x` must already carry RoPE exactly as written by `apply_rope` (interleaved (real, imag)
@@ -505,8 +510,13 @@ class PinnedRingKVCache:
         ring = self.capacity - n
 
         # Write the new entries. With n == 0 this is `abs_pos % capacity`, as in RingKVCache.
-        abs_pos = torch.arange(T, device=self.end_offset.device, dtype=torch.long) + self.end_offset
-        slots = torch.where(abs_pos < n, abs_pos, n + torch.remainder(abs_pos - n, ring))
+        abs_pos = (
+            torch.arange(T, device=self.end_offset.device, dtype=torch.long)
+            + self.end_offset
+        )
+        slots = torch.where(
+            abs_pos < n, abs_pos, n + torch.remainder(abs_pos - n, ring)
+        )
         self.cache[0].index_copy_(2, slots, k)
         self.cache[1].index_copy_(2, slots, v)
         self.end_offset.add_(T)
@@ -515,8 +525,11 @@ class PinnedRingKVCache:
         # Re-encode the pinned prefix right before the oldest ring entry (no-op when n == 0).
         shift = torch.clamp(end - self.capacity, min=0)
         head = self.cache[0, :, :, : self.max_pinned]
-        head.copy_(_reencode_pinned_prefix(
-            self.pinned_keys, head, n, shift, self._pin_slots, self.max_period))
+        head.copy_(
+            _reencode_pinned_prefix(
+                self.pinned_keys, head, n, shift, self._pin_slots, self.max_period
+            )
+        )
 
         # Positions exactly as RingKVCache computes them (used while nothing is pinned).
         all_slots = self._slots
@@ -610,6 +623,9 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
         # We try to follow the default PyTorch MHA convention, to easily compare results.
         self.in_proj_weight = in_proj.weight
         self.in_proj_bias = in_proj.bias
+        self.in_proj_adapter: tp.Optional[tp.Callable[[torch.Tensor], torch.Tensor]] = (
+            None
+        )
         self.out_proj = nn.Linear(
             embed_dim, mult * embed_dim, bias=False, **factory_kwargs
         )
@@ -632,9 +648,14 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
         if self.kv_pin_max > 0:
             assert self.rope is not None, "KV prefix pinning requires RoPE."
             kv_cache = PinnedRingKVCache(
-                batch_size, self.num_heads, dim_per_head, capacity,
-                max_pinned=self.kv_pin_max, max_period=self.rope.max_period,
-                device=device, dtype=dtype,
+                batch_size,
+                self.num_heads,
+                dim_per_head,
+                capacity,
+                max_pinned=self.kv_pin_max,
+                max_period=self.rope.max_period,
+                device=device,
+                dtype=dtype,
             )
         else:
             kv_cache = RingKVCache(
@@ -671,6 +692,8 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
             )
         else:
             projected = nn.functional.linear(query, self.in_proj_weight)
+        if self.in_proj_adapter is not None:
+            projected = projected + self.in_proj_adapter(query)
         q, k, v = rearrange(
             projected, "b t (p h d) -> p b h t d", p=3, h=self.num_heads
         )
@@ -784,12 +807,12 @@ class StreamingTransformerLayer(StreamingModule[_LayerState]):
                 f" got {len(dim_feedforward)} != {weights_per_step}"
             )
         if gating == "none":
-            assert (
-                not weights_per_step
-            ), "weights_per_step without gating not supported for now."
-            assert not isinstance(
-                dim_feedforward, list
-            ), "List dim_feedforward without gating not supported for now."
+            assert not weights_per_step, (
+                "weights_per_step without gating not supported for now."
+            )
+            assert not isinstance(dim_feedforward, list), (
+                "List dim_feedforward without gating not supported for now."
+            )
             self.linear1 = nn.Linear(
                 d_model, dim_feedforward, bias=False, **factory_kwargs
             )
@@ -862,7 +885,7 @@ class StreamingTransformerLayer(StreamingModule[_LayerState]):
 
     def forward(self, x: torch.Tensor):
         with ExitStack() as stack:
-            if x.device.type != 'cuda':
+            if x.device.type != "cuda":
                 stack.enter_context(no_compile())
             x = self._sa_block(x)
             x = self._ff_block(x)
