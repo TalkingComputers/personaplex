@@ -892,11 +892,11 @@ class StreamingTransformerLayer(StreamingModule[_LayerState]):
             return self._ff_block(self._sa_block(x))
 
     def forward(self, x: torch.Tensor):
-        if self.checkpointing and torch.is_grad_enabled():
+        state = self._streaming_state
+        if self.checkpointing and state is None and torch.is_grad_enabled():
             x = checkpoint(self._blocks, x, use_reentrant=False)
         else:
             x = self._blocks(x)
-        state = self._streaming_state
         if state:
             state.offset_cpu += x.shape[1]
         return x
