@@ -692,8 +692,8 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
             )
         else:
             projected = nn.functional.linear(query, self.in_proj_weight)
-            if self.in_proj_adapter is not None:
-                projected = projected + self.in_proj_adapter(query)
+        if self.in_proj_adapter is not None:
+            projected = projected + self.in_proj_adapter(query)
         q, k, v = rearrange(
             projected, "b t (p h d) -> p b h t d", p=3, h=self.num_heads
         )
