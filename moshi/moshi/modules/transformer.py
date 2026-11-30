@@ -39,6 +39,7 @@ from einops import rearrange
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ..utils.compile import no_compile, torch_compile_lazy
 from .gating import make_gating
@@ -799,6 +800,7 @@ class StreamingTransformerLayer(StreamingModule[_LayerState]):
         self.linear2: tp.Optional[nn.Module] = None
         self.activation = activation
         self.skip_self_attn = skip_self_attn
+        self.checkpointing = False
 
         if isinstance(dim_feedforward, list):
             assert dim_feedforward
@@ -883,16 +885,21 @@ class StreamingTransformerLayer(StreamingModule[_LayerState]):
         update = self.self_attn(x, x, x)
         return x_orig + self.layer_scale_1(update)
 
-    def forward(self, x: torch.Tensor):
+    def _blocks(self, x: torch.Tensor) -> torch.Tensor:
         with ExitStack() as stack:
             if x.device.type != "cuda":
                 stack.enter_context(no_compile())
-            x = self._sa_block(x)
-            x = self._ff_block(x)
-            state = self._streaming_state
-            if state:
-                state.offset_cpu += x.shape[1]
-            return x
+            return self._ff_block(self._sa_block(x))
+
+    def forward(self, x: torch.Tensor):
+        if self.checkpointing and torch.is_grad_enabled():
+            x = checkpoint(self._blocks, x, use_reentrant=False)
+        else:
+            x = self._blocks(x)
+        state = self._streaming_state
+        if state:
+            state.offset_cpu += x.shape[1]
+        return x
 
 
 @dataclass
