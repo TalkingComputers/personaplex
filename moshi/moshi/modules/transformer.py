@@ -575,6 +575,14 @@ class _MHAState:
 class StreamingMultiheadAttention(StreamingModule[_MHAState]):
     """Similar to `nn.MultiheadAttention` but with support for streaming, causal evaluation.
 
+    A causal attention keeps the keys at most `context - 1` steps before each query. Without a
+    streaming state the keys are the queries' own steps, so a sequence of at most `context` steps
+    leaves only the lower triangle, and the attention passes `is_causal` instead of a mask:
+    PyTorch's flash kernel takes no `attn_mask` (torch 2.14.1,
+    aten/src/ATen/native/transformers/sdp_utils_cpp.h `check_for_attn_mask`). A longer
+    sequence, and a streaming cache, whose keys sit in ring order beside empty slots, keep the
+    mask built from the keys' positions.
+
     Args:
         embed_dim (int): Dimension to project to.
         num_heads (int): Number of heads.
@@ -703,7 +711,9 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
             q, k = self.rope(q, k, offset, time_before_heads=False)
 
         k, v, pos_k = self._complete_kv(k, v)
-        if self.causal:
+        is_within_context = self.context is None or T <= self.context
+        is_causal = self.causal and state is None and is_within_context
+        if self.causal and not is_causal:
             pos_k = pos_k.view(1, -1)
             pos_q = offset + torch.arange(T, device=q.device, dtype=torch.long).view(
                 -1, 1
@@ -714,7 +724,9 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
                 attn_bias = attn_bias & (delta < self.context)
         else:
             attn_bias = None
-        x = F.scaled_dot_product_attention(q, k, v, attn_bias, dropout_p=0.0)
+        x = F.scaled_dot_product_attention(
+            q, k, v, attn_bias, dropout_p=0.0, is_causal=is_causal
+        )
 
         x = rearrange(x, "b h t d -> b t (h d)")
         if self.weights_per_step:
